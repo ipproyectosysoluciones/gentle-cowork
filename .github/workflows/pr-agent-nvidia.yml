@@ -32,6 +32,9 @@ jobs:
           node-version: '22'
           cache: 'pnpm'
 
+      - name: Approve build scripts (pnpm 11 security)
+        run: pnpm approve-builds @google/genai esbuild protobufjs
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 

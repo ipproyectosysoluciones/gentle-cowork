@@ -429,8 +429,8 @@ export interface Blackboard {
   getNodes(): NodeRegistration[];
   /** Phase 8.2: Worker registration with skills for matching */
   registerWorker(worker: WorkerRegistration): void;
-  /** Phase 8.2: Auto-match and assign a pending contract to the best worker */
-  matchAndAssignContract(id: string, presentedFence?: number): TaskContract | undefined;
+  /** Phase 8.2: Auto-match and assign a pending contract to the best worker. */
+  matchAndAssignContract(id: string, presentedFence?: number, guardConfig?: GuardConfig): TaskContract | undefined;
   /** Orphan recovery (master-only) */
   runOrphanRecovery(): { recovered: number; requeued: number };
   /** Merge contracts from another node (conflict resolution by version counter) */
@@ -787,7 +787,7 @@ export function openBlackboard(filePath: string): Blackboard {
       });
     },
     /** Phase 8.2: Auto-match and assign a pending contract to the best worker. */
-    matchAndAssignContract: (id: string, presentedFence?: number): TaskContract | undefined => {
+    matchAndAssignContract: (id: string, presentedFence?: number, guardConfig?: GuardConfig): TaskContract | undefined => {
       return withWriteLock(() => {
         // Validate fence inside the lock (H3: cryptographic fence must match exactly)
         if (lease && typeof presentedFence === "number") {
@@ -805,6 +805,31 @@ export function openBlackboard(filePath: string): Blackboard {
         if (!requirements || requirements.length === 0) {
           // No skill requirements - cannot auto-match
           return undefined;
+        }
+        
+        // Budget guard evaluation (if contract has budget)
+        const budget = existing.budget;
+        if (budget) {
+          const currentUsage = usage.get(id);
+          if (currentUsage) {
+            const currentBudget: Budget = {
+              modelCalls: { limit: budget.modelCalls.limit, measured: currentUsage.modelCalls },
+              tokens: { limit: budget.tokens.limit, measured: currentUsage.tokens ?? null },
+              wallTime: { limit: budget.wallTime.limit, measured: currentUsage.wallTimeMs },
+            };
+            const config = guardConfig ?? { warningThreshold: 0.8, pauseThreshold: 1.0, onExceeded: "pause+escalate" as const, onWarning: "escalate" as const };
+            const evalResult = evaluateGuards(currentBudget, config);
+            const exceeded: string[] = [];
+            for (const [dim, result] of Object.entries(evalResult)) {
+              if (result.state === "exceeded") exceeded.push(dim);
+            }
+            if (exceeded.length > 0) {
+              // Budget exceeded - do not assign, return undefined (caller can check reason via evaluateGuardsAndAssign)
+              return undefined;
+            }
+            // Note: warnings don't block assignment, only escalate (logged by master)
+          }
+          // No usage yet - cannot evaluate, proceed
         }
         
         // Create matcher with default weights

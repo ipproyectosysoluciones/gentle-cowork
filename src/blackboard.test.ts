@@ -2338,6 +2338,147 @@ describe("Phase 8.2 — Worker matching integration", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("respects budget guards - does not assign when exceeded", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      // Register a worker with required skills
+      const worker: WorkerRegistration = {
+        nodeId: "worker-backend",
+        role: "worker",
+        capabilities: ["implementer"],
+        skills: [
+          {
+            skillId: "backend.api-design",
+            proficiency: "expert",
+            evidence: [],
+            lastValidated: new Date().toISOString(),
+            decayFactor: 0.1,
+          },
+        ],
+        currentLoad: 0,
+        capacity: 100,
+        costPerToken: 0.001,
+        assignedTasks: 0,
+        startedAt: new Date().toISOString(),
+        lastHeartbeat: new Date().toISOString(),
+        status: "alive",
+      };
+      board.registerWorker(worker);
+
+      // Create a contract with budget
+      const budget = {
+        modelCalls: { limit: 10, measured: 0 },
+        tokens: { limit: 10000, measured: 0 },
+        wallTime: { limit: 60000, measured: 0 },
+      };
+      const contract = board.putContract({
+        id: "contract-5",
+        objective: "Build API",
+        role: "implementer",
+        scope: ["src/api.ts"],
+        acceptanceCriteria: ["API works"],
+        specRef: "odd/tasks/test.md",
+        artifacts: [],
+        status: "pending",
+        version: 1,
+        history: [{ status: "pending", version: 1, nodeId: "master", timestamp: new Date().toISOString() }],
+        requiredSkills: [
+          { skillId: "backend.api-design", minProficiency: "proficient", weight: 1.0 },
+        ],
+        budget,
+      } as any);
+
+      // Record usage that EXCEEDS the budget limit
+      board.recordUsage({
+        contractId: "contract-5",
+        nodeId: "worker-a",
+        sample: { modelCalls: 15, tokens: null, wallTimeMs: 100 },
+      });
+
+      // Try to match and assign with guard config - should NOT assign (budget exceeded)
+      const guardConfig = { warningThreshold: 0.8, pauseThreshold: 1.0, onExceeded: "pause+escalate" as const, onWarning: "escalate" as const };
+      const assigned = board.matchAndAssignContract("contract-5", undefined, guardConfig);
+      expect(assigned).toBeUndefined();
+      expect(board.getContract("contract-5")?.status).toBe("pending");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("respects budget guards - assigns when under limit", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      // Register a worker with required skills
+      const worker: WorkerRegistration = {
+        nodeId: "worker-backend",
+        role: "worker",
+        capabilities: ["implementer"],
+        skills: [
+          {
+            skillId: "backend.api-design",
+            proficiency: "expert",
+            evidence: [],
+            lastValidated: new Date().toISOString(),
+            decayFactor: 0.1,
+          },
+        ],
+        currentLoad: 0,
+        capacity: 100,
+        costPerToken: 0.001,
+        assignedTasks: 0,
+        startedAt: new Date().toISOString(),
+        lastHeartbeat: new Date().toISOString(),
+        status: "alive",
+      };
+      board.registerWorker(worker);
+
+      // Create a contract with budget
+      const budget = {
+        modelCalls: { limit: 10, measured: 0 },
+        tokens: { limit: 10000, measured: 0 },
+        wallTime: { limit: 60000, measured: 0 },
+      };
+      const contract = board.putContract({
+        id: "contract-6",
+        objective: "Build API",
+        role: "implementer",
+        scope: ["src/api.ts"],
+        acceptanceCriteria: ["API works"],
+        specRef: "odd/tasks/test.md",
+        artifacts: [],
+        status: "pending",
+        version: 1,
+        history: [{ status: "pending", version: 1, nodeId: "master", timestamp: new Date().toISOString() }],
+        requiredSkills: [
+          { skillId: "backend.api-design", minProficiency: "proficient", weight: 1.0 },
+        ],
+        budget,
+      } as any);
+
+      // Record usage UNDER the budget limit
+      board.recordUsage({
+        contractId: "contract-6",
+        nodeId: "worker-a",
+        sample: { modelCalls: 3, tokens: null, wallTimeMs: 100 },
+      });
+
+      // Try to match and assign with guard config - SHOULD assign
+      const guardConfig = { warningThreshold: 0.8, pauseThreshold: 1.0, onExceeded: "pause+escalate" as const, onWarning: "escalate" as const };
+      const assigned = board.matchAndAssignContract("contract-6", undefined, guardConfig);
+      expect(assigned).toBeDefined();
+      expect(assigned?.status).toBe("in_progress");
+      expect(assigned?.workerNodeId).toBe("worker-backend");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 ;

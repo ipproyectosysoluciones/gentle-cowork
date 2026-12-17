@@ -33,7 +33,9 @@ jobs:
           cache: 'pnpm'
 
       - name: Install dependencies (with build script approval)
-        run: pnpm install --frozen-lockfile --ignore-scripts=false
+        run: |
+          pnpm approve-builds @google/genai esbuild protobufjs
+          pnpm install --frozen-lockfile
 
       - name: Run TypeScript typecheck
         id: typecheck

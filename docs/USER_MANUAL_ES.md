@@ -1,3 +1,17 @@
+---
+title: Manual de Usuario — gentle-cowork (Español)
+owner: gentle-cowork-team
+sources:
+  - src/gentle-cowork.ts
+  - src/blackboard.ts
+  - src/verifier.ts
+  - src/subagent.ts
+  - src/orchestrator/master.ts
+  - src/orchestrator/worker.ts
+verified: 6c2f540
+status: current
+---
+
 # Manual de Usuario — gentle-cowork
 
 **Versión:** 1.2.2 | **Fecha:** 2026-11-12 | **Compatibilidad:** Pi / gentle-shell ≥ 1.5.0

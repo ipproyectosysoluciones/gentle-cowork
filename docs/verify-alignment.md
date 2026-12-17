@@ -1,3 +1,13 @@
+---
+title: Verify Alignment — native review integration
+owner: gentle-cowork-team
+sources:
+  - src/verifier.ts
+  - src/types.ts
+verified: 6c2f540
+status: current
+---
+
 # Verify Alignment with gentle-shell Native Review Integration
 
 ## Current Implementation (gentle-cowork)

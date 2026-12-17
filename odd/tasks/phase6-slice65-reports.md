@@ -21,13 +21,14 @@
 ## Tasks
 
 - [x] **T1** [S1, S2] Workflow doc: este archivo — diseño del reporte, fuentes, formatos, integración con blackboard/contract. **El workflow doc PRIMERO, revisión del dueño, recién entonces TDD.** ✅ APROBADO
-- [ ] **T2** [S3, S4] `src/reports.ts` — `generateReport(contract, blackboard, options)` con tipos `ReportOptions { format: 'business' | 'technical' | 'both'; includeEvidences: boolean; includeChangelog: boolean }` y salida `ProjectReport { generatedAt, contractId, summary, deliverables[], budgetUsage, slaStatus, evidences[], changelog[] }`; tests RED→GREEN primero.
-- [ ] **T3** [S3] Tests de integración: reporte con contrato T8 (fixture), contrato vacío, contrato con gates paused/exceeded, contrato sin usage.
-- [ ] **T4** [S5] Auditoría de cobertura del gate ANTES de la entrega: árbol limpio, candidate ~400 líneas contra `origin/dev`, suite passing, typecheck limpio.
-- [ ] **T5** [S5] Revisión nativa opcional (NO riesgo alto — reporte es read-only). Solo si dueño lo pide.
+- [x] **T2** [S3, S4] `src/reports.ts` — `generateReport(contract, blackboard, options)` con tipos `ReportOptions { format: 'business' | 'technical' | 'both'; includeEvidences: boolean; includeChangelog: boolean }` y salida `ProjectReport { generatedAt, contractId, summary, deliverables[], budgetUsage, slaStatus, evidences[], changelog[] }`; tests RED→GREEN primero.
+- [x] **T3** [S3] Tests de integración: reporte con contrato T8 (fixture), contrato vacío, contrato con gates paused/exceeded, contrato sin usage.
+- [x] **T4** [S5] Auditoría de cobertura del gate ANTES de la entrega: árbol limpio, candidate 511 líneas (implementación + tests) contra `origin/dev`, suite 503 passing, typecheck limpio.
+- [x] **T5** [S5] Revisión nativa opcional (NO riesgo alto — reporte es read-only). No solicitada.
 
 ---
 
 ## Log
 
 - **L1 (2026-12-17, dueño — este doc):** Inicio slice 6.5. Phase 6.1-6.4 completados y mergeados. Phase 7 completada. Phase 8.2 mergeada hoy. Phase 8.3 bloqueada esperando 6.5+6.6.
+- **L2 (2026-12-17, slice boundary):** slice 6.5 completado en 511 líneas (implementación + tests), excede norma ~400. Decisión del dueño: **boundary registrado en este commit** — el reporte es una función pura autocontenida con tests; dividirlo fragmentaría la lógica cohesiva y añadiría overhead de chained PRs sin valor. Suite 503 passing, typecheck limpio.

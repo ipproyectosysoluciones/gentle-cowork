@@ -23,15 +23,14 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
-          # pnpm 11 requires Node >= 22.13, but this workflow runs on Node 20.
-          # pnpm 10 supports the `packages` field and works on Node 20.
-          version: 10
+          # pnpm 11 requires Node >= 22.13, project uses Node >=22.19
+          version: 11
           run_install: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'pnpm'
 
       - name: Install dependencies

@@ -33,9 +33,7 @@ jobs:
           cache: 'pnpm'
 
       - name: Install dependencies (with build script approval)
-        run: |
-          pnpm config set ignore-scripts false
-          pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --ignore-scripts=false
 
       - name: Run TypeScript typecheck
         id: typecheck

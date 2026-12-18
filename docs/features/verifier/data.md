@@ -5,7 +5,7 @@ sources:
   - src/verifier.ts
   - src/types.ts
   - docs/verify-alignment.md
-verified: 6c2f540
+verified: e04b202
 status: current
 ---
 

@@ -5,7 +5,7 @@ sources:
   - src/verifier.ts
   - docs/verify-alignment.md
   - src/roles.ts
-verified: 6c2f540
+verified: e04b202
 status: current
 ---
 

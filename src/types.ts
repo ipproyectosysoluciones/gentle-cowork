@@ -96,6 +96,7 @@ export function createTaskContract(
 }
 
 import type { Budget } from "./contract/schema.ts";
+import type { MicroSkillRequirement, SkillEvidence } from "./skill-taxonomy.ts";
 import { resolve, normalize, isAbsolute, relative } from "node:path";
 
 export type TaskStatus = "pending" | "in_progress" | "completed" | "failed" | "paused";
@@ -152,6 +153,12 @@ export interface TaskContract {
 
   /** Budget limits for this contract (Phase 6.4). */
   budget?: Budget;
+
+  /** Required micro-skills with minimum proficiency and weight (Phase 8.2). */
+  requiredSkills?: MicroSkillRequirement[];
+
+  /** Estimated cost for this contract based on matched worker (Phase 8.2). */
+  estimatedCost?: number;
 }
 
 /** Node registration for multi-node coordination. */
@@ -162,6 +169,17 @@ export interface NodeRegistration {
   startedAt: string;
   lastHeartbeat: string;
   status: "alive" | "stale";
+
+  /** Declared micro-skills with proficiency evidence (Phase 8.2). */
+  skills?: SkillEvidence[];
+  /** Current load (0-100 scale) (Phase 8.2). */
+  currentLoad?: number;
+  /** Maximum capacity (0-100 scale) (Phase 8.2). */
+  capacity?: number;
+  /** Cost per token in currency units (Phase 8.2). */
+  costPerToken?: number;
+  /** Current assigned tasks count (Phase 8.2). */
+  assignedTasks?: number;
 }
 
 /** Lease information with fencing token. */
@@ -190,4 +208,75 @@ export interface VerifyVerdict {
 
   /** Free-text explanation of the verdict. */
   report: string;
+}
+
+// ============================================================================
+// Phase 7.4 — Validation Suites Types
+// ============================================================================
+
+/** A single finding from a validation suite. */
+export interface ValidationFinding {
+  /** Unique identifier for this finding. */
+  id: string;
+  /** Severity level. */
+  severity: "info" | "warning" | "error";
+  /** Human-readable message. */
+  message: string;
+  /** Optional location (file:line). */
+  location?: string;
+  /** Optional suggestion for fixing. */
+  suggestion?: string;
+}
+
+/** Result of running a validation suite. */
+export interface ValidationResult {
+  /** The suite that produced this result. */
+  suiteId: string;
+  /** Whether the suite passed. */
+  passed: boolean;
+  /** Individual findings from the suite. */
+  findings: ValidationFinding[];
+  /** Optional metadata (duration, etc.). */
+  metadata?: Record<string, unknown>;
+}
+
+/** Context passed to validation suites. Shape depends on the suite. */
+export interface ValidationContext {
+  /** File contents for static analysis (SAST). */
+  files?: Record<string, string>;
+  /** Metrics for performance/maintainability suites. */
+  metrics?: {
+    wallTimeMs?: number;
+    memoryMB?: number;
+    cpuPercent?: number;
+    cyclomaticComplexity?: number;
+    coupling?: number;
+    coverage?: number;
+  };
+  /** Thresholds for threshold-based suites. */
+  thresholds?: {
+    wallTimeMs?: number;
+    memoryMB?: number;
+    cpuPercent?: number;
+    cyclomaticComplexity?: number;
+    coupling?: number;
+    coverage?: number;
+  };
+  /** Arbitrary additional data. */
+  [key: string]: unknown;
+}
+
+/** A validation suite that can be run against a codebase/context. */
+export interface ValidationSuite {
+  /** Unique identifier (e.g., "sast-basic"). */
+  id: string;
+  /** Human-readable name. */
+  name: string;
+  /** Version of the suite. */
+  version: string;
+  /**
+   * Runs the suite against the given context.
+   * Context shape depends on the suite (files, metrics, thresholds, etc.)
+   */
+  run(context: ValidationContext): Promise<ValidationResult>;
 }

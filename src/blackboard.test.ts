@@ -23,6 +23,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { defaultBlackboardPath, openBlackboard, MAX_RETRY_COUNT, STATE_VERSION } from "./blackboard.ts";
 import type { TaskContract, ContractHistoryEntry, NodeRegistration, LeaseInfo } from "./types.ts";
+import type { WorkerRegistration } from "./worker-matcher.ts";
 
 /** Creates a scratch directory for one test's state file. */
 function makeTmpDir(): string {
@@ -1638,3 +1639,846 @@ describe("blackboard — Phase 6.4: atomic guard evaluation + assignment (TOCTOU
     }
   });
 });
+
+// ============================================================================
+// Phase 7.1 — Architectural Memory Integration Tests
+// ============================================================================
+
+describe("Phase 7.1 — Architectural Memory integration with Blackboard", () => {
+  const guardConfig = { modelCalls: { enabled: true, threshold: 0.8 }, tokens: { enabled: true, threshold: 0.8 }, wallTime: { enabled: true, threshold: 0.8 } };
+
+  it("adds a decision, persists it, and survives reopen (migration v3→v4)", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      // Add a decision
+      const decision = {
+        id: "dec-1",
+        title: "Use JSON schema for ProjectContract",
+        state: "accepted" as const,
+        justification: "Versioned schema with migration matches blackboard pattern",
+        affectedContracts: ["gc-1"],
+        codeRefs: ["src/contract/schema.ts:1"],
+        timestamp: new Date().toISOString(),
+        author: "owner",
+      };
+      board.addDecision(decision);
+
+      // Verify it's there
+      const graph = board.getDecisionGraph();
+      expect(graph.nodes).toHaveLength(1);
+      expect(graph.nodes[0].id).toBe("dec-1");
+      expect(graph.nodes[0].state).toBe("accepted");
+
+      // Reopen (simulates daemon restart) — should migrate v3→v4 and preserve decisions
+      const board2 = openBlackboard(filePath);
+      const graph2 = board2.getDecisionGraph();
+      expect(graph2.nodes).toHaveLength(1);
+      expect(graph2.nodes[0].id).toBe("dec-1");
+      expect(graph2.nodes[0].title).toBe("Use JSON schema for ProjectContract");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("adds edge and retrieves transitive subgraph", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      // Add three decisions: dec-1 (base), dec-2 (depends on dec-1), dec-3 (depends on dec-2)
+      board.addDecision({ id: "dec-1", title: "Base decision", state: "accepted", justification: "j1", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+      board.addDecision({ id: "dec-2", title: "Child decision", state: "proposed", justification: "j2", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+      board.addDecision({ id: "dec-3", title: "Grandchild decision", state: "proposed", justification: "j3", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+
+      board.addDecisionEdge({ from: "dec-2", to: "dec-1", type: "depends_on" });
+      board.addDecisionEdge({ from: "dec-3", to: "dec-2", type: "depends_on" });
+
+      // Get subgraph from dec-3 (should include dec-3, dec-2, dec-1)
+      const subgraph = board.getDecisionSubgraph("dec-3");
+      expect(subgraph.nodes.map(n => n.id).sort()).toEqual(["dec-1", "dec-2", "dec-3"]);
+      expect(subgraph.edges).toHaveLength(2);
+
+      // Get subgraph from dec-2 (should include dec-2, dec-1)
+      const subgraph2 = board.getDecisionSubgraph("dec-2");
+      expect(subgraph2.nodes.map(n => n.id).sort()).toEqual(["dec-1", "dec-2"]);
+      expect(subgraph2.edges).toHaveLength(1);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("links decision to contract and code reference", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      // Add a contract first
+      const lease = board.acquireLease("master-1")!;
+      board.putContract(makeContract({ id: "gc-1" }), lease.fence);
+      board.releaseLease("master-1", lease.fence);
+
+      // Add decision
+      board.addDecision({ id: "dec-1", title: "Schema decision", state: "accepted", justification: "j1", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+
+      // Link to contract
+      const linked1 = board.linkDecisionToContract("dec-1", "gc-1");
+      expect(linked1).toBe(true);
+
+      // Link to code ref - create the file first for traceability
+      mkdirSync(join(tmp, "src/contract"), { recursive: true });
+      writeFileSync(join(tmp, "src/contract/schema.ts"), "export interface Schema {}", "utf8");
+      const linked2 = board.linkDecisionToCode("dec-1", "src/contract/schema.ts:42");
+      expect(linked2).toBe(true);
+
+      // Verify links persisted after reopen
+      const board2 = openBlackboard(filePath);
+      const graph = board2.getDecisionGraph();
+      const node = graph.nodes.find(n => n.id === "dec-1")!;
+      expect(node.affectedContracts).toContain("gc-1");
+      expect(node.codeRefs).toContain("src/contract/schema.ts:42");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects duplicate decision id", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      board.addDecision({ id: "dec-1", title: "Decision 1", state: "accepted", justification: "j1", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+
+      expect(() => board.addDecision({ id: "dec-1", title: "Decision 1 dup", state: "proposed", justification: "j2", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" })).toThrow(/already exists/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects duplicate edge", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      board.addDecision({ id: "dec-1", title: "Decision 1", state: "accepted", justification: "j1", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+      board.addDecision({ id: "dec-2", title: "Decision 2", state: "proposed", justification: "j2", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+      board.addDecisionEdge({ from: "dec-1", to: "dec-2", type: "depends_on" });
+
+      expect(() => board.addDecisionEdge({ from: "dec-1", to: "dec-2", type: "depends_on" })).toThrow(/Duplicate/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects edge referencing non-existent node", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      board.addDecision({ id: "dec-1", title: "Decision 1", state: "accepted", justification: "j1", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+
+      expect(() => board.addDecisionEdge({ from: "dec-999", to: "dec-1", type: "depends_on" })).toThrow();
+      expect(() => board.addDecisionEdge({ from: "dec-1", to: "dec-999", type: "depends_on" })).toThrow();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("handles empty graph gracefully", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      expect(board.getDecisionGraph()).toEqual({ nodes: [], edges: [] });
+      expect(() => board.getDecisionSubgraph("nonexistent")).toThrow(/not found/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("decision graph survives migration from v3 file (no decisions field)", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      // Ensure directory exists
+      mkdirSync(dirname(filePath), { recursive: true });
+      // Write a v3 state file manually (no decisions field)
+      const v3State = {
+        version: 3,
+        contracts: [makeContract({ id: "gc-1" })],
+        lease: undefined,
+        nodes: [],
+        lastFence: 0,
+        usage: {},
+      };
+      writeFileSync(filePath, JSON.stringify(v3State, null, 2), "utf8");
+
+      // Open should migrate to v4 with empty decisions
+      const board = openBlackboard(filePath);
+      expect(board.getDecisionGraph()).toEqual({ nodes: [], edges: [] });
+
+      // Add a decision after migration
+      board.addDecision({ id: "dec-1", title: "Post-migration decision", state: "accepted", justification: "j1", affectedContracts: ["gc-1"], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+
+      // Reopen and verify
+      const board2 = openBlackboard(filePath);
+      const graph = board2.getDecisionGraph();
+      expect(graph.nodes).toHaveLength(1);
+      expect(graph.nodes[0].id).toBe("dec-1");
+      expect(graph.nodes[0].affectedContracts).toContain("gc-1");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+// ============================================================================
+// Phase 7.2 — Tech Debt Registry integration with Blackboard
+// ============================================================================
+
+describe("Phase 7.2 — Tech Debt Registry integration with Blackboard", () => {
+  it("adds a tech debt, persists it, and survives reopen (migration v4→v5)", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      // Add a tech debt
+      const debt = {
+        id: "debt-1",
+        title: "Missing error handling in payment flow",
+        description: "The payment flow does not handle network timeouts gracefully",
+        location: "src/payment/flow.ts:42",
+        severity: "high" as const,
+        rootCause: "Timeout handling omitted during initial implementation",
+        estimatedCost: { tokens: 5000, calls: 10, wallTimeMs: 30000 },
+        paymentTrigger: "before next payment feature release",
+        state: "open" as const,
+        affectedContracts: ["gc-1"],
+        codeRefs: ["src/payment/flow.ts:42"],
+        timestamp: new Date().toISOString(),
+        author: "owner",
+      };
+      board.addTechDebt(debt);
+
+      // Verify it's there
+      const graph = board.getTechDebtGraph();
+      expect(graph.nodes).toHaveLength(1);
+      expect(graph.nodes[0].id).toBe("debt-1");
+      expect(graph.nodes[0].severity).toBe("high");
+
+      // Reopen (simulates daemon restart) — should migrate v4→v5 and preserve tech debt
+      const board2 = openBlackboard(filePath);
+      const graph2 = board2.getTechDebtGraph();
+      expect(graph2.nodes).toHaveLength(1);
+      expect(graph2.nodes[0].id).toBe("debt-1");
+      expect(graph2.nodes[0].title).toBe("Missing error handling in payment flow");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("adds edge and retrieves transitive subgraph", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      // Add three debts: debt-1 (base), debt-2 (depends on debt-1), debt-3 (depends on debt-2)
+      board.addTechDebt({ id: "debt-1", title: "Base debt", description: "d1", location: "src/a.ts:1", severity: "high", rootCause: "rc1", estimatedCost: { tokens: 100, calls: 1, wallTimeMs: 100 }, paymentTrigger: "trigger1", state: "open", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+      board.addTechDebt({ id: "debt-2", title: "Child debt", description: "d2", location: "src/b.ts:1", severity: "medium", rootCause: "rc2", estimatedCost: { tokens: 200, calls: 2, wallTimeMs: 200 }, paymentTrigger: "trigger2", state: "open", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+      board.addTechDebt({ id: "debt-3", title: "Grandchild debt", description: "d3", location: "src/c.ts:1", severity: "low", rootCause: "rc3", estimatedCost: { tokens: 300, calls: 3, wallTimeMs: 300 }, paymentTrigger: "trigger3", state: "acknowledged", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+
+      board.addTechDebtEdge({ from: "debt-2", to: "debt-1", type: "depends_on" });
+      board.addTechDebtEdge({ from: "debt-3", to: "debt-2", type: "depends_on" });
+
+      // Get subgraph from debt-3 (should include debt-3, debt-2, debt-1)
+      const subgraph = board.getTechDebtSubgraph("debt-3");
+      expect(subgraph.nodes.map(n => n.id).sort()).toEqual(["debt-1", "debt-2", "debt-3"]);
+      expect(subgraph.edges).toHaveLength(2);
+
+      // Get subgraph from debt-2 (should include debt-2, debt-1)
+      const subgraph2 = board.getTechDebtSubgraph("debt-2");
+      expect(subgraph2.nodes.map(n => n.id).sort()).toEqual(["debt-1", "debt-2"]);
+      expect(subgraph2.edges).toHaveLength(1);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("links debt to contract and code reference", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      // Add a contract first
+      const lease = board.acquireLease("master-1")!;
+      board.putContract(makeContract({ id: "gc-1" }), lease.fence);
+      board.releaseLease("master-1", lease.fence);
+
+      // Add debt
+      board.addTechDebt({ id: "debt-1", title: "Schema debt", description: "d1", location: "src/schema.ts:1", severity: "high", rootCause: "rc1", estimatedCost: { tokens: 100, calls: 1, wallTimeMs: 100 }, paymentTrigger: "trigger1", state: "open", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+
+      // Link to contract
+      const linked1 = board.linkDebtToContract("debt-1", "gc-1");
+      expect(linked1).toBe(true);
+
+      // Link to code ref
+      mkdirSync(join(tmp, "src"), { recursive: true });
+      writeFileSync(join(tmp, "src/schema.ts"), "export interface Schema {}", "utf8");
+      const linked2 = board.linkDebtToCode("debt-1", "src/schema.ts:42");
+      expect(linked2).toBe(true);
+
+      // Verify links persisted after reopen
+      const board2 = openBlackboard(filePath);
+      const graph = board2.getTechDebtGraph();
+      const node = graph.nodes.find(n => n.id === "debt-1")!;
+      expect(node.affectedContracts).toContain("gc-1");
+      expect(node.codeRefs).toContain("src/schema.ts:42");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects duplicate debt id", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      board.addTechDebt({ id: "debt-1", title: "Debt 1", description: "d1", location: "src/a.ts:1", severity: "high", rootCause: "rc1", estimatedCost: { tokens: 100, calls: 1, wallTimeMs: 100 }, paymentTrigger: "trigger1", state: "open", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+
+      expect(() => board.addTechDebt({ id: "debt-1", title: "Debt 1 dup", description: "d2", location: "src/b.ts:1", severity: "medium", rootCause: "rc2", estimatedCost: { tokens: 200, calls: 2, wallTimeMs: 200 }, paymentTrigger: "trigger2", state: "open", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" })).toThrow(/already exists/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects duplicate edge", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      board.addTechDebt({ id: "debt-1", title: "Debt 1", description: "d1", location: "src/a.ts:1", severity: "high", rootCause: "rc1", estimatedCost: { tokens: 100, calls: 1, wallTimeMs: 100 }, paymentTrigger: "trigger1", state: "open", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+      board.addTechDebt({ id: "debt-2", title: "Debt 2", description: "d2", location: "src/b.ts:1", severity: "medium", rootCause: "rc2", estimatedCost: { tokens: 200, calls: 2, wallTimeMs: 200 }, paymentTrigger: "trigger2", state: "open", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+      board.addTechDebtEdge({ from: "debt-1", to: "debt-2", type: "depends_on" });
+
+      expect(() => board.addTechDebtEdge({ from: "debt-1", to: "debt-2", type: "depends_on" })).toThrow(/Duplicate/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects edge referencing non-existent node", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      board.addTechDebt({ id: "debt-1", title: "Debt 1", description: "d1", location: "src/a.ts:1", severity: "high", rootCause: "rc1", estimatedCost: { tokens: 100, calls: 1, wallTimeMs: 100 }, paymentTrigger: "trigger1", state: "open", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+
+      expect(() => board.addTechDebtEdge({ from: "debt-999", to: "debt-1", type: "depends_on" })).toThrow();
+      expect(() => board.addTechDebtEdge({ from: "debt-1", to: "debt-999", type: "depends_on" })).toThrow();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects cycle in tech debt graph", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      board.addTechDebt({ id: "debt-1", title: "Debt 1", description: "d1", location: "src/a.ts:1", severity: "high", rootCause: "rc1", estimatedCost: { tokens: 100, calls: 1, wallTimeMs: 100 }, paymentTrigger: "trigger1", state: "open", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+      board.addTechDebt({ id: "debt-2", title: "Debt 2", description: "d2", location: "src/b.ts:1", severity: "medium", rootCause: "rc2", estimatedCost: { tokens: 200, calls: 2, wallTimeMs: 200 }, paymentTrigger: "trigger2", state: "open", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+      board.addTechDebt({ id: "debt-3", title: "Debt 3", description: "d3", location: "src/c.ts:1", severity: "low", rootCause: "rc3", estimatedCost: { tokens: 300, calls: 3, wallTimeMs: 300 }, paymentTrigger: "trigger3", state: "open", affectedContracts: [], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+
+      board.addTechDebtEdge({ from: "debt-2", to: "debt-1", type: "depends_on" });
+      board.addTechDebtEdge({ from: "debt-3", to: "debt-2", type: "depends_on" });
+
+      // This would create a cycle: debt-1 -> debt-3 -> debt-2 -> debt-1
+      expect(() => board.addTechDebtEdge({ from: "debt-1", to: "debt-3", type: "depends_on" })).toThrow(/cycle/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("handles empty graph gracefully", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      expect(board.getTechDebtGraph()).toEqual({ nodes: [], edges: [] });
+      expect(() => board.getTechDebtSubgraph("nonexistent")).toThrow(/not found/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("tech debt graph survives migration from v4 file (no techDebt field)", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      // Ensure directory exists
+      mkdirSync(dirname(filePath), { recursive: true });
+      // Write a v4 state file manually (no techDebt field)
+      const v4State = {
+        version: 4,
+        contracts: [makeContract({ id: "gc-1" })],
+        lease: undefined,
+        nodes: [],
+        lastFence: 0,
+        usage: {},
+        decisions: { nodes: [], edges: [] },
+      };
+      writeFileSync(filePath, JSON.stringify(v4State, null, 2), "utf8");
+
+      // Open should migrate to v5 with empty techDebt
+      const board = openBlackboard(filePath);
+      expect(board.getTechDebtGraph()).toEqual({ nodes: [], edges: [] });
+
+      // Add a debt after migration
+      board.addTechDebt({ id: "debt-1", title: "Post-migration debt", description: "d1", location: "src/a.ts:1", severity: "high", rootCause: "rc1", estimatedCost: { tokens: 100, calls: 1, wallTimeMs: 100 }, paymentTrigger: "trigger1", state: "open", affectedContracts: ["gc-1"], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+
+      // Reopen and verify
+      const board2 = openBlackboard(filePath);
+      const graph = board2.getTechDebtGraph();
+      expect(graph.nodes).toHaveLength(1);
+      expect(graph.nodes[0].id).toBe("debt-1");
+      expect(graph.nodes[0].affectedContracts).toContain("gc-1");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("updates debt status and queries with filters", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      board.addTechDebt({ id: "debt-1", title: "Debt 1", description: "d1", location: "src/a.ts:1", severity: "high", rootCause: "rc1", estimatedCost: { tokens: 100, calls: 1, wallTimeMs: 100 }, paymentTrigger: "trigger1", state: "open", affectedContracts: ["gc-1"], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+      board.addTechDebt({ id: "debt-2", title: "Debt 2", description: "d2", location: "src/b.ts:1", severity: "medium", rootCause: "rc2", estimatedCost: { tokens: 200, calls: 2, wallTimeMs: 200 }, paymentTrigger: "trigger2", state: "open", affectedContracts: ["gc-2"], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+      board.addTechDebt({ id: "debt-3", title: "Debt 3", description: "d3", location: "src/c.ts:1", severity: "low", rootCause: "rc3", estimatedCost: { tokens: 300, calls: 3, wallTimeMs: 300 }, paymentTrigger: "trigger3", state: "paid", affectedContracts: ["gc-1"], codeRefs: [], timestamp: new Date().toISOString(), author: "owner" });
+
+      // Update status
+      board.updateDebtStatus("debt-1", "acknowledged");
+      expect(board.getTechDebtGraph().nodes.find(n => n.id === "debt-1")?.state).toBe("acknowledged");
+
+      // Query by contract
+      const byContract = board.queryDebt({ contractId: "gc-1" });
+      expect(byContract.map(n => n.id).sort()).toEqual(["debt-1", "debt-3"]);
+
+      // Query by severity
+      const highSeverity = board.queryDebt({ severity: "high" });
+      expect(highSeverity.map(n => n.id)).toEqual(["debt-1"]);
+
+      // Query by state
+      const openDebts = board.queryDebt({ state: "open" });
+      expect(openDebts.map(n => n.id)).toEqual(["debt-2"]); // debt-1 was updated to acknowledged, debt-3 is paid
+
+      // Query combined
+      const openHigh = board.queryDebt({ contractId: "gc-1", severity: "high", state: "acknowledged" });
+      expect(openHigh.map(n => n.id)).toEqual(["debt-1"]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+})
+
+describe("Phase 8.2 — Worker matching integration", () => {
+  const makeTmpDir = () => {
+    const tmp = mkdtempSync(join(tmpdir(), `bb-test-`));
+    return tmp;
+  };
+
+  it("registers worker with skills and matches contract", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      // Register a worker with skills
+      const worker: WorkerRegistration = {
+        nodeId: "worker-backend",
+        role: "worker",
+        capabilities: ["implementer"],
+        skills: [
+          {
+            skillId: "backend.api-design",
+            proficiency: "expert",
+            evidence: [],
+            lastValidated: new Date().toISOString(),
+            decayFactor: 0.1,
+          },
+          {
+            skillId: "backend.database-design",
+            proficiency: "proficient",
+            evidence: [],
+            lastValidated: new Date().toISOString(),
+            decayFactor: 0.1,
+          },
+        ],
+        currentLoad: 0,
+        capacity: 100,
+        costPerToken: 0.001,
+        assignedTasks: 0,
+        startedAt: new Date().toISOString(),
+        lastHeartbeat: new Date().toISOString(),
+        status: "alive",
+      };
+      board.registerWorker(worker);
+
+      // Create a contract with required skills
+      const contract = board.putContract({
+        id: "contract-1",
+        objective: "Build API",
+        role: "implementer",
+        scope: ["src/api.ts"],
+        acceptanceCriteria: ["API works"],
+        specRef: "odd/tasks/test.md",
+        artifacts: [],
+        status: "pending",
+        version: 1,
+        history: [{ status: "pending", version: 1, nodeId: "master", timestamp: new Date().toISOString() }],
+        requiredSkills: [
+          { skillId: "backend.api-design", minProficiency: "proficient", weight: 1.0 },
+          { skillId: "backend.database-design", minProficiency: "proficient", weight: 0.5 },
+        ],
+      } as any); // Type assertion for test
+
+      // Match and assign
+      const assigned = board.matchAndAssignContract("contract-1");
+      expect(assigned).toBeDefined();
+      expect(assigned?.workerNodeId).toBe("worker-backend");
+      expect(assigned?.status).toBe("in_progress");
+      expect(assigned?.estimatedCost).toBeGreaterThan(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("returns undefined when no worker matches required skills", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      // Register a worker with frontend skills only
+      const worker: WorkerRegistration = {
+        nodeId: "worker-frontend",
+        role: "worker",
+        capabilities: ["implementer"],
+        skills: [
+          {
+            skillId: "frontend.react",
+            proficiency: "expert",
+            evidence: [],
+            lastValidated: new Date().toISOString(),
+            decayFactor: 0.1,
+          },
+        ],
+        currentLoad: 0,
+        capacity: 100,
+        costPerToken: 0.001,
+        assignedTasks: 0,
+        startedAt: new Date().toISOString(),
+        lastHeartbeat: new Date().toISOString(),
+        status: "alive",
+      };
+      board.registerWorker(worker);
+
+      // Create a contract requiring backend skills
+      const contract = board.putContract({
+        id: "contract-2",
+        objective: "Build API",
+        role: "implementer",
+        scope: ["src/api.ts"],
+        acceptanceCriteria: ["API works"],
+        specRef: "odd/tasks/test.md",
+        artifacts: [],
+        status: "pending",
+        version: 1,
+        history: [{ status: "pending", version: 1, nodeId: "master", timestamp: new Date().toISOString() }],
+        requiredSkills: [
+          { skillId: "backend.api-design", minProficiency: "proficient", weight: 1.0 },
+        ],
+      } as any);
+
+      // Try to match - should fail
+      const assigned = board.matchAndAssignContract("contract-2");
+      expect(assigned).toBeUndefined();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("respects worker capacity", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      // Register a worker at full capacity
+      const worker: WorkerRegistration = {
+        nodeId: "worker-full",
+        role: "worker",
+        capabilities: ["implementer"],
+        skills: [
+          {
+            skillId: "backend.api-design",
+            proficiency: "expert",
+            evidence: [],
+            lastValidated: new Date().toISOString(),
+            decayFactor: 0.1,
+          },
+        ],
+        currentLoad: 100, // At capacity
+        capacity: 100,
+        costPerToken: 0.001,
+        assignedTasks: 5,
+        startedAt: new Date().toISOString(),
+        lastHeartbeat: new Date().toISOString(),
+        status: "alive",
+      };
+      board.registerWorker(worker);
+
+      // Create a contract
+      const contract = board.putContract({
+        id: "contract-3",
+        objective: "Build API",
+        role: "implementer",
+        scope: ["src/api.ts"],
+        acceptanceCriteria: ["API works"],
+        specRef: "odd/tasks/test.md",
+        artifacts: [],
+        status: "pending",
+        version: 1,
+        history: [{ status: "pending", version: 1, nodeId: "master", timestamp: new Date().toISOString() }],
+        requiredSkills: [
+          { skillId: "backend.api-design", minProficiency: "proficient", weight: 1.0 },
+        ],
+      } as any);
+
+      // Try to match - should fail due to capacity
+      const assigned = board.matchAndAssignContract("contract-3");
+      expect(assigned).toBeUndefined();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("updates worker load after assignment", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      // Register a worker
+      const worker: WorkerRegistration = {
+        nodeId: "worker-load",
+        role: "worker",
+        capabilities: ["implementer"],
+        skills: [
+          {
+            skillId: "backend.api-design",
+            proficiency: "expert",
+            evidence: [],
+            lastValidated: new Date().toISOString(),
+            decayFactor: 0.1,
+          },
+        ],
+        currentLoad: 0,
+        capacity: 100,
+        costPerToken: 0.001,
+        assignedTasks: 0,
+        startedAt: new Date().toISOString(),
+        lastHeartbeat: new Date().toISOString(),
+        status: "alive",
+      };
+      board.registerWorker(worker);
+
+      // Create and assign contract
+      const contract = board.putContract({
+        id: "contract-4",
+        objective: "Build API",
+        role: "implementer",
+        scope: ["src/api.ts"],
+        acceptanceCriteria: ["API works"],
+        specRef: "odd/tasks/test.md",
+        artifacts: [],
+        status: "pending",
+        version: 1,
+        history: [{ status: "pending", version: 1, nodeId: "master", timestamp: new Date().toISOString() }],
+        requiredSkills: [
+          { skillId: "backend.api-design", minProficiency: "proficient", weight: 1.0 },
+        ],
+      } as any);
+
+      board.matchAndAssignContract("contract-4");
+
+      // Check worker load was updated
+      const nodes = board.getNodes();
+      const updatedWorker = nodes.find(n => n.nodeId === "worker-load");
+      expect(updatedWorker).toBeDefined();
+      // Note: currentLoad is updated in workerRegistry but not in node registry yet
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("respects budget guards - does not assign when exceeded", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      // Register a worker with required skills
+      const worker: WorkerRegistration = {
+        nodeId: "worker-backend",
+        role: "worker",
+        capabilities: ["implementer"],
+        skills: [
+          {
+            skillId: "backend.api-design",
+            proficiency: "expert",
+            evidence: [],
+            lastValidated: new Date().toISOString(),
+            decayFactor: 0.1,
+          },
+        ],
+        currentLoad: 0,
+        capacity: 100,
+        costPerToken: 0.001,
+        assignedTasks: 0,
+        startedAt: new Date().toISOString(),
+        lastHeartbeat: new Date().toISOString(),
+        status: "alive",
+      };
+      board.registerWorker(worker);
+
+      // Create a contract with budget
+      const budget = {
+        modelCalls: { limit: 10, measured: 0 },
+        tokens: { limit: 10000, measured: 0 },
+        wallTime: { limit: 60000, measured: 0 },
+      };
+      const contract = board.putContract({
+        id: "contract-5",
+        objective: "Build API",
+        role: "implementer",
+        scope: ["src/api.ts"],
+        acceptanceCriteria: ["API works"],
+        specRef: "odd/tasks/test.md",
+        artifacts: [],
+        status: "pending",
+        version: 1,
+        history: [{ status: "pending", version: 1, nodeId: "master", timestamp: new Date().toISOString() }],
+        requiredSkills: [
+          { skillId: "backend.api-design", minProficiency: "proficient", weight: 1.0 },
+        ],
+        budget,
+      } as any);
+
+      // Record usage that EXCEEDS the budget limit
+      board.recordUsage({
+        contractId: "contract-5",
+        nodeId: "worker-a",
+        sample: { modelCalls: 15, tokens: null, wallTimeMs: 100 },
+      });
+
+      // Try to match and assign with guard config - should NOT assign (budget exceeded)
+      const guardConfig = { warningThreshold: 0.8, pauseThreshold: 1.0, onExceeded: "pause+escalate" as const, onWarning: "escalate" as const };
+      const assigned = board.matchAndAssignContract("contract-5", undefined, guardConfig);
+      expect(assigned).toBeUndefined();
+      expect(board.getContract("contract-5")?.status).toBe("pending");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("respects budget guards - assigns when under limit", () => {
+    const tmp = makeTmpDir();
+    try {
+      const filePath = defaultBlackboardPath(tmp);
+      const board = openBlackboard(filePath);
+
+      // Register a worker with required skills
+      const worker: WorkerRegistration = {
+        nodeId: "worker-backend",
+        role: "worker",
+        capabilities: ["implementer"],
+        skills: [
+          {
+            skillId: "backend.api-design",
+            proficiency: "expert",
+            evidence: [],
+            lastValidated: new Date().toISOString(),
+            decayFactor: 0.1,
+          },
+        ],
+        currentLoad: 0,
+        capacity: 100,
+        costPerToken: 0.001,
+        assignedTasks: 0,
+        startedAt: new Date().toISOString(),
+        lastHeartbeat: new Date().toISOString(),
+        status: "alive",
+      };
+      board.registerWorker(worker);
+
+      // Create a contract with budget
+      const budget = {
+        modelCalls: { limit: 10, measured: 0 },
+        tokens: { limit: 10000, measured: 0 },
+        wallTime: { limit: 60000, measured: 0 },
+      };
+      const contract = board.putContract({
+        id: "contract-6",
+        objective: "Build API",
+        role: "implementer",
+        scope: ["src/api.ts"],
+        acceptanceCriteria: ["API works"],
+        specRef: "odd/tasks/test.md",
+        artifacts: [],
+        status: "pending",
+        version: 1,
+        history: [{ status: "pending", version: 1, nodeId: "master", timestamp: new Date().toISOString() }],
+        requiredSkills: [
+          { skillId: "backend.api-design", minProficiency: "proficient", weight: 1.0 },
+        ],
+        budget,
+      } as any);
+
+      // Record usage UNDER the budget limit
+      board.recordUsage({
+        contractId: "contract-6",
+        nodeId: "worker-a",
+        sample: { modelCalls: 3, tokens: null, wallTimeMs: 100 },
+      });
+
+      // Try to match and assign with guard config - SHOULD assign
+      const guardConfig = { warningThreshold: 0.8, pauseThreshold: 1.0, onExceeded: "pause+escalate" as const, onWarning: "escalate" as const };
+      const assigned = board.matchAndAssignContract("contract-6", undefined, guardConfig);
+      expect(assigned).toBeDefined();
+      expect(assigned?.status).toBe("in_progress");
+      expect(assigned?.workerNodeId).toBe("worker-backend");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+;

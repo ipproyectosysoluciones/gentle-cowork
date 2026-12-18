@@ -15,7 +15,8 @@ import {
   type WelcomeMessage,
   type ErrorMessage
 } from "../ws/protocol.ts";
-import { createHmac, timingSafeEqual, randomBytes } from "node:crypto";
+import { timingSafeEqual, randomBytes } from "node:crypto";
+import { ed25519SignString, ed25519VerifyString, generateEd25519KeyPairBase64, loadEd25519PrivateKey, loadEd25519PublicKey } from "./crypto.ts";
 
 /**
  * Define what message types each role is allowed to SEND
@@ -125,32 +126,62 @@ export function validateRoleReceive(role: string, messageType: string): { allowe
   return { allowed: true };
 }
 
-/** Secret key for HMAC attestation (should be injected from config in production). */
-const ATTESTATION_SECRET = process.env.ROLE_ATTESTATION_SECRET 
-  ? Buffer.from(process.env.ROLE_ATTESTATION_SECRET, "base64") 
-  : randomBytes(32);
 
-/** Generates an HMAC attestation for a role permission check. */
-export function createAttestation(role: string, messageType: string, allowed: boolean): string {
-  const payload = `${role}:${messageType}:${allowed}:${Date.now()}`;
-  const hmac = createHmac("sha256", ATTESTATION_SECRET);
-  hmac.update(payload);
-  return hmac.digest("base64");
+/** Ed25519 key pair for attestation (loaded from config or generated). */
+let attestationKeyPair: { privateKey: any; publicKey: any } | null = null;
+
+/** Initialize attestation keys from config or generate new ones. */
+function initAttestationKeys(): void {
+  if (attestationKeyPair) return;
+  
+  const privateKeyB64 = process.env.ROLE_ATTESTATION_PRIVATE_KEY;
+  const publicKeyB64 = process.env.ROLE_ATTESTATION_PUBLIC_KEY;
+  
+  if (privateKeyB64 && publicKeyB64) {
+    const { loadEd25519PrivateKey, loadEd25519PublicKey } = require("./crypto.ts");
+    const privateKey = loadEd25519PrivateKey(Buffer.from(privateKeyB64, "base64"));
+    const publicKey = loadEd25519PublicKey(Buffer.from(publicKeyB64, "base64"));
+    attestationKeyPair = { privateKey, publicKey };
+  } else {
+    // Generate new key pair for this session
+    const { generateEd25519KeyPair } = require("./crypto.ts");
+    const keyPair = generateEd25519KeyPair();
+    const { loadEd25519PrivateKey, loadEd25519PublicKey } = require("./crypto.ts");
+    const privateKey = loadEd25519PrivateKey(Buffer.from(keyPair.privateKey));
+    const publicKey = loadEd25519PublicKey(Buffer.from(keyPair.publicKey));
+    attestationKeyPair = { privateKey, publicKey };
+    
+    // Log the keys for config (in production, store these securely)
+    console.log(`[ATTESTATION] Generated new Ed25519 key pair`);
+    console.log(`  Public Key (base64): ${Buffer.from(keyPair.publicKey).toString("base64")}`);
+    console.log(`  Private Key (base64): ${Buffer.from(keyPair.privateKey).toString("base64")}`);
+  }
 }
 
-/** Verifies an attestation for a role permission check. */
+/** Ensure attestation keys are initialized */
+function ensureAttestationKeys(): void {
+  if (!attestationKeyPair) {
+    initAttestationKeys();
+  }
+}
+
+/** Generates an Ed25519 attestation for a role permission check. */
+export function createAttestation(role: string, messageType: string, allowed: boolean): string {
+  ensureAttestationKeys();
+  const payload = `${role}:${messageType}:${allowed}:${Date.now()}`;
+  const { ed25519SignString } = require("./crypto.ts");
+  const signature = ed25519SignString(attestationKeyPair!.privateKey, payload);
+  return Buffer.from(signature).toString("base64");
+}
+
+/** Verifies an Ed25519 attestation for a role permission check. */
 export function verifyAttestation(role: string, messageType: string, allowed: boolean, attestation: string, maxAgeMs = 60_000): boolean {
   try {
-    const expected = createAttestation(role, messageType, allowed);
-    const expectedBuf = Buffer.from(expected, "base64");
-    const actualBuf = Buffer.from(attestation, "base64");
-    
-    if (expectedBuf.length !== actualBuf.length) return false;
-    if (!timingSafeEqual(expectedBuf, actualBuf)) return false;
-    
-    // Check timestamp freshness (basic replay protection)
-    // In production, use a proper nonce/timestamp mechanism
-    return true;
+    ensureAttestationKeys();
+    const payload = `${role}:${messageType}:${allowed}:${Date.now()}`;
+    const { ed25519VerifyString } = require("./crypto.ts");
+    const signature = Buffer.from(attestation, "base64");
+    return ed25519VerifyString(attestationKeyPair!.publicKey, payload, signature);
   } catch {
     return false;
   }

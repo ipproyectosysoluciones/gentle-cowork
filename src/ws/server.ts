@@ -89,6 +89,9 @@ export class WSServer {
 	private leaseProcessing = false;
 	// Rate limiting: Map<IP, { count: number; windowStart: number }>
 	private rateLimitMap = new Map<string, { count: number; windowStart: number }>();
+	// Nonce store for replay protection (H5)
+	// Map<nonce, expiryTimestamp>
+	private nonceStore = new Map<string, number>();
 
 	constructor(
 		private readonly port: number = validateWSPort(process.env.WS_PORT),
@@ -216,7 +219,25 @@ export class WSServer {
 							this.sendError(ws, "stale_timestamp", "Message timestamp expired or in future");
 							return;
 						}
-						// TODO: Check nonce uniqueness (store recent nonces with TTL)
+						// H5: Check nonce uniqueness with TTL
+						const nonce = signedMsg.nonce;
+						const now = Date.now();
+						const existingExpiry = this.nonceStore.get(nonce);
+						if (existingExpiry !== undefined) {
+							if (existingExpiry > now) {
+								this.sendError(ws, "replay_detected", "Nonce already used");
+								return;
+							} else {
+								// Expired entry, will be overwritten
+							}
+						}
+						// Store nonce with expiry (configurable TTL, default 60s)
+						const nonceTtlMs = parseInt(process.env.ZT_REPLAY_MAX_AGE_MS || "60000", 10);
+						this.nonceStore.set(nonce, now + nonceTtlMs);
+						// Cleanup expired nonces periodically
+						if (this.nonceStore.size > 10000) {
+							this.cleanupNonceStore(now);
+						}
 					}
 
 					if (!this.isValidClientMessage(msg)) {
@@ -347,6 +368,14 @@ export class WSServer {
 		
 		entry.count++;
 		return true;
+	}
+
+	private cleanupNonceStore(now: number): void {
+		for (const [nonce, expiry] of this.nonceStore.entries()) {
+			if (expiry <= now) {
+				this.nonceStore.delete(nonce);
+			}
+		}
 	}
 
 	private log(msg: string): void {

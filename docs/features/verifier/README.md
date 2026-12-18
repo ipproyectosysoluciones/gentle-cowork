@@ -6,7 +6,7 @@ sources:
   - src/verifier.test.ts
   - docs/verify-alignment.md
   - agents/cowork-verifier.md
-verified: 6c2f540
+verified: e04b202
 status: current
 ---
 

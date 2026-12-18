@@ -4,6 +4,7 @@ import { AllowlistStore } from "./allowlist.ts";
 import { validateRoleSend, validateRoleReceive } from "./role-permissions.ts";
 import { createMTLSServerWithCallback, generateCertificate, generateCACertificate } from "./mtls.ts";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { loadZeroTrustConfig } from "./config.ts";
 
 /** Identity advertised in every welcome message. */
 const SERVER_NODE_ID = `zero-trust-server-${process.pid}`;
@@ -80,8 +81,11 @@ function sendError(ws: WebSocket, code: string, message: string): void {
 }
 
 export async function startServer(): Promise<void> {
+	// Load zero-trust configuration
+	const config = loadZeroTrustConfig();
+
 	// Initialize allowlist store
-	allowlistStore = new AllowlistStore("./allowlist.json");
+	allowlistStore = new AllowlistStore(config.allowlist.filePath);
 
 	// Create rate limiter for admin API (M1)
 	const adminRateLimiter = new AdminRateLimiter(60, 1); // 60 req/min per IP
@@ -100,18 +104,26 @@ export async function startServer(): Promise<void> {
 	// Generate self-signed cert for testing (in production, load from files)
 	const { cert, key } = generateCertificate();
 
-	// Create mTLS server with custom verification
-	const server = createMTLSServerWithCallback({
-		cert,
-		key,
-		ca: caCert,
-		port: parseInt(process.env.TEST_PORT || "4322", 10),
-		verifyCallback: (cert, host) => {
-			// Custom verification: check if cert is in allowlist by fingerprint
-			// For now, accept all certs signed by our CA
-			return true;
-		},
-	});
+	let server: ReturnType<typeof createServer> | ReturnType<typeof import("node:http").createServer>;
+	if (config.mtls.enabled) {
+		// Create mTLS server with custom verification
+		server = createMTLSServerWithCallback({
+			cert,
+			key,
+			ca: caCert,
+			port: parseInt(process.env.TEST_PORT || String(config.mtls.port), 10),
+			verifyCallback: (cert, host) => {
+				// Custom verification: check if cert is in allowlist by fingerprint
+				// For now, accept all certs signed by our CA
+				return true;
+			},
+		});
+	} else {
+		// Create plain HTTP server (for testing only)
+		const http = await import("node:http");
+		server = http.createServer();
+		server.listen(parseInt(process.env.TEST_PORT || String(config.mtls.port), 10));
+	}
 
 	// Attach request handler for admin API
 	server.on("request", (req, res) => {

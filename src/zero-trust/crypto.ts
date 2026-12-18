@@ -6,6 +6,9 @@
  */
 
 import forge from "node-forge";
+import * as nodeCrypto from "node:crypto";
+import type { KeyObject } from "node:crypto";
+const { generateKeyPairSync } = nodeCrypto;
 
 export interface CertificatePair {
 	cert: string;  // PEM-encoded certificate
@@ -203,6 +206,72 @@ export function verifyCertificate(certPem: string, caCertPem: string): boolean {
 		return false;
 	}
 }
+
+// ============================================================================
+// Ed25519 Signing Support (for Role Attestation & Verdict Signing)
+// ============================================================================
+
+/** Ed25519 Key Pair */
+export interface Ed25519KeyPair {
+	publicKey: Uint8Array;
+	privateKey: Uint8Array;
+}
+
+/** Generate Ed25519 key pair for attestation/signing */
+export function generateEd25519KeyPair(): Ed25519KeyPair {
+	const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+	return {
+		publicKey: publicKey.export({ type: "spki", format: "der" }),
+		privateKey: privateKey.export({ type: "pkcs8", format: "der" }),
+	};
+}
+
+/** Load Ed25519 private key from DER */
+export function loadEd25519PrivateKey(der: Uint8Array): KeyObject {
+	return nodeCrypto.createPrivateKey({ key: Buffer.from(der), format: "der", type: "pkcs8" });
+}
+
+/** Load Ed25519 public key from DER */
+export function loadEd25519PublicKey(der: Uint8Array): KeyObject {
+	return nodeCrypto.createPublicKey({ key: Buffer.from(der), format: "der", type: "spki" });
+}
+
+/** Sign data with Ed25519 private key */
+export function ed25519Sign(privateKey: KeyObject, data: Uint8Array): Uint8Array {
+	return nodeCrypto.sign(null, data, privateKey);
+}
+
+/** Verify Ed25519 signature */
+export function ed25519Verify(publicKey: KeyObject, data: Uint8Array, signature: Uint8Array): boolean {
+	try {
+		return nodeCrypto.verify(null, data, publicKey, signature);
+	} catch {
+		return false;
+	}
+}
+
+/** Sign string data with Ed25519 */
+export function ed25519SignString(privateKey: KeyObject, data: string): Uint8Array {
+	return ed25519Sign(privateKey, new TextEncoder().encode(data));
+}
+
+/** Verify Ed25519 signature on string data */
+export function ed25519VerifyString(publicKey: KeyObject, data: string, signature: Uint8Array): boolean {
+	return ed25519Verify(publicKey, new TextEncoder().encode(data), signature);
+}
+
+/** Generate Ed25519 key pair and return as base64 strings */
+export function generateEd25519KeyPairBase64(): { publicKey: string; privateKey: string } {
+	const { publicKey, privateKey } = generateEd25519KeyPair();
+	return {
+		publicKey: Buffer.from(publicKey).toString("base64"),
+		privateKey: Buffer.from(privateKey).toString("base64"),
+	};
+}
+
+// ============================================================================
+// Certificate Helpers (existing)
+// ============================================================================
 
 /**
  * Parse PEM certificate and return metadata.

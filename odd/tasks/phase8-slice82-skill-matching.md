@@ -41,6 +41,7 @@
 - **L3 (2026-11-13):** T1 completado — workflow doc revisado y aprobado. Implementación ya validada (commits dcf0dad, 601da5b).
 - **L4 (2026-11-13):** T5 auditoría gate coverage completada.
 - **L5 (2026-12-17):** T6 completada — revisión nativa readability + reliability ambos ✅ tras reinicio de sesión Pi. Slice 8.2 **CERRADO** listo para merge a `dev`.
+- **L6 (2026-12-17):** Revisión nativa core (commit 6c2f540) **APROBADA** — lineage `review-c31b1ff8c3e79aa4`, 9 hallazgos advisos documentados. Docs sync (commit 284ea93) exento (mecánico, 41 archivos, excede budget).
 
 ## Gate Coverage Audit (T5)
 
@@ -98,6 +99,19 @@
 
 - **Tests**: 490 passing (3 todo), 31 test files
 - **Typecheck**: `tsc --noEmit` clean
-- **Diff**: 7 archivos, 277 inserciones, 85 eliminaciones (~324 líneas netas, bajo límite ~400)
+- **Diff core (6c2f540)**: 4 archivos, 248 ins / 85 del (~333 netas, bajo límite ~400)
+- **Diff docs sync (284ea93)**: 41 archivos docs (mecánico: update verified hash)
 - **Gate coverage**: todos los entry points de asignación cubiertos o exentos documentados
-- **Revisión nativa**: readability + reliability ✅ completados
+- **Revisión nativa core**: readability + reliability ✅ **APROBADO** (lineage `review-c31b1ff8c3e79aa4`)
+  - 9 hallazgos advisos (informativos, no bloqueantes):
+    - R2-1: Constantes de budget guard sin justificar (0.8 warning, 1.0 pause)
+    - R2-2: JSDoc faltante en `guardConfig` parameter
+    - R2-3: Default guard config inline, variable `exceeded` nombre engañoso
+    - R2-4: Tests duplican setup, magic numbers (15 vs 3 modelCalls)
+    - R3-01: Falta test coverage para warning state (0.8-1.0)
+    - R3-02: Falta test coverage para contract sin budget
+    - R3-03: Falta test coverage para contract con budget sin usage
+    - R3-04: Default GuardConfig inline (alloc por llamada)
+    - R3-05: Inconsistencia `tokens ?? null` vs direct values
+  - **Follow-up**: Crear issue para address hallazgos en slice 8.3 o posterior
+- **Revisión nativa docs sync**: Saltada (mecánico, bajo riesgo, excede budget)
